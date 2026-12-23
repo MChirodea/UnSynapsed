@@ -1,5 +1,6 @@
 //! Subscribe only while a Linux sleep rule is active. The D-Bus thread never
 //! opens devices. Hand the delay lock to the worker for one lighting update.
+use crate::wake::Wake;
 use anyhow::{Context, Result, ensure};
 use futures_lite::StreamExt;
 use std::{sync::mpsc, time::Duration};
@@ -27,7 +28,7 @@ impl Monitor {
         )
     }
 
-    pub(super) fn start() -> Result<Self> {
+    pub(super) fn start(wake: Wake) -> Result<Self> {
         ensure!(!crate::TEST_SUPPORT, "No system bus in simulations");
         let (ready, setup) = mpsc::channel();
         let (send, events) = mpsc::channel();
@@ -42,12 +43,13 @@ impl Monitor {
                     rt.block_on(async {
                         tokio::select! {
                             _ = stopped => Ok(()),
-                            result = listen(&ready, send) => result,
+                            result = listen(&ready, send, &wake) => result,
                         }
                     })
                 };
                 if let Err(e) = run() {
                     let _ = ready.send(Err(e));
+                    wake.now();
                 }
             })?;
         setup
@@ -106,6 +108,7 @@ async fn inhibit(manager: &Proxy<'_>) -> Result<OwnedFd> {
 async fn listen(
     ready: &mpsc::Sender<Result<()>>,
     events: mpsc::Sender<Option<OwnedFd>>,
+    wake: &Wake,
 ) -> Result<()> {
     let bus = Connection::system().await?;
     let manager = Proxy::new(
@@ -131,9 +134,11 @@ async fn listen(
         if preparing {
             if let Some(fd) = delay.take() {
                 events.send(Some(fd))?;
+                wake.now();
             }
         } else if delay.is_none() {
             events.send(None)?;
+            wake.now();
             delay = Some(inhibit(&manager).await?);
         }
     }

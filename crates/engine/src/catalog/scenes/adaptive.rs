@@ -385,11 +385,31 @@ impl Rule {
     }
 }
 
+// A power event should never start or stop another device's display
+// or idle rule, especially while the desktop is no longer responding.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Update {
+    Desktop,
+    Sleep,
+    #[cfg(target_os = "linux")]
+    Wake,
+}
+impl Update {
+    fn includes(self, options: Options) -> bool {
+        self == Self::Desktop || options.sleep()
+    }
+    #[cfg(target_os = "linux")]
+    fn transition(preparing: bool) -> Self {
+        if preparing { Self::Sleep } else { Self::Wake }
+    }
+}
 #[derive(Default)]
 pub struct Rules {
     active: BTreeMap<u16, Rule>,
     #[cfg(target_os = "linux")]
     power: Option<power::Monitor>,
+    #[cfg(target_os = "linux")]
+    power_wake: crate::wake::Wake,
     cooler: Option<(Settings, Box<hanbo::Levels>)>,
     pointer: Option<(i32, i32)>,
     moved: Option<Instant>,
@@ -547,6 +567,19 @@ impl Rules {
         brightness(&mut l, &profile, &all, 100, &mut vec![], memory, scope)
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn wake_on_power(&mut self, wake: crate::wake::Wake) {
+        self.power_wake = wake;
+    }
+    // Relinquish the device without restoring it. Keep the worker's
+    // wake channel so the user can turn lighting management back on.
+    pub fn relinquish(&mut self) {
+        *self = Self {
+            #[cfg(target_os = "linux")]
+            power_wake: self.power_wake.clone(),
+            ..Default::default()
+        };
+    }
     pub fn status(&self) -> Status {
         self.active
             .iter()
@@ -604,7 +637,7 @@ impl Rules {
     pub fn change(&mut self, r: Request, scenes: &mut Bank, routes: &radio::Routes) -> Result<()> {
         #[cfg(target_os = "linux")]
         if r.target.as_ref().is_some_and(|s| s.options.sleep) && self.power.is_none() {
-            self.power = Some(power::Monitor::start()?);
+            self.power = Some(power::Monitor::start(self.power_wake.clone())?);
         }
         let signal = if r
             .target
@@ -764,7 +797,7 @@ impl Rules {
         let was_preparing = monitor.preparing();
         let (preparing, _delay) = self.power_state(scenes)?;
         if preparing != was_preparing {
-            self.update(scenes, preparing)?;
+            self.update(scenes, Update::transition(preparing))?;
         }
         Ok(())
     }
@@ -773,28 +806,36 @@ impl Rules {
         let (preparing, _delay) = self.power_state(scenes)?;
         #[cfg(not(target_os = "linux"))]
         let preparing = false;
-        self.update(scenes, preparing)
+        self.update(
+            scenes,
+            if preparing {
+                Update::Sleep
+            } else {
+                Update::Desktop
+            },
+        )
     }
-    fn update(&mut self, scenes: &mut Bank, preparing: bool) -> Result<()> {
+    fn update(&mut self, scenes: &mut Bank, event: Update) -> Result<()> {
         if self.active.is_empty() && self.cooler.is_none() {
             return Ok(());
         }
-        let signal = if self
-            .options()
-            .any(|(_, o)| o.needs_activity() && !(preparing && o.sleep()))
+        let signal = if event != Update::Sleep
+            && self
+                .options()
+                .any(|(_, o)| event.includes(o) && o.needs_activity())
         {
             activity::sample()
         } else {
             Activity::default()
         };
-        self.advance(scenes, signal, Instant::now(), preparing)
+        self.advance(scenes, signal, Instant::now(), event)
     }
     fn advance(
         &mut self,
         scenes: &mut Bank,
         a: Activity,
         now: Instant,
-        preparing: bool,
+        event: Update,
     ) -> Result<()> {
         if let Some(xy) = a.pointer
             && self.pointer.replace(xy).is_some_and(|old| old != xy)
@@ -805,7 +846,7 @@ impl Rules {
             .moved
             .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(3));
         let percent = |opts: Options, motion| -> Result<u8> {
-            if preparing && opts.sleep() {
+            if event == Update::Sleep {
                 return Ok(0);
             }
             opts.check(a)?;
@@ -813,6 +854,7 @@ impl Rules {
         };
         let mut error = None;
         if let Some((settings, c)) = self.cooler.as_mut()
+            && event.includes(settings.options)
             && let Err(e) = percent(settings.options, false).and_then(|n| c.apply(n))
         {
             let restore = c.release();
@@ -828,6 +870,9 @@ impl Rules {
             .active
             .extract_if(.., |_, r| {
                 let opts = r.settings.options;
+                if !event.includes(opts) {
+                    return false;
+                }
                 match percent(opts, moving).and_then(|n| r.apply(scenes, n)) {
                     Ok(()) => false,
                     Err(e) => {
@@ -990,8 +1035,8 @@ mod tests {
         player.frame()?;
         let target = Output::Product(0xf2c);
         scenes.0.insert(target, player);
-        for preparing in [false, true] {
-            rules.advance(&mut scenes, signal(0, true, 0), Instant::now(), preparing)?;
+        for event in [Update::Desktop, Update::Sleep] {
+            rules.advance(&mut scenes, signal(0, true, 0), Instant::now(), event)?;
             // No regular Studio frame in between the two events.
             assert_eq!(
                 scenes.0[&target].zones[&26].last.level,
@@ -1075,7 +1120,12 @@ mod tests {
         assert!(opts.display && !opts.sleep);
         assert_eq!(levels(rules.active.get_mut(&0xf2c).unwrap())?, [0; 2]);
         for (off, expected) in [(true, 0), (false, 127)] {
-            rules.advance(&mut scenes, signal(0, off, 0), Instant::now(), false)?;
+            rules.advance(
+                &mut scenes,
+                signal(0, off, 0),
+                Instant::now(),
+                Update::Desktop,
+            )?;
             assert_eq!(
                 levels(rules.active.get_mut(&0xf2c).unwrap())?,
                 [expected; 2]
@@ -1120,6 +1170,29 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn sleep_rule_skips_unrelated_desktop_rules_and_keeps_the_waker_across_opt_out() -> Result<()> {
+        let mut rules = Rules::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        rules.wake_on_power(crate::wake::Wake::new(move || {
+            let _ = tx.send(());
+        }));
+        let mut scenes = Bank::default();
+        let mut r = rule()?;
+        r.apply(&mut scenes, 25)?;
+        rules.active.insert(0xf2c, r);
+        for event in [Update::Sleep, Update::Wake] {
+            rules.advance(&mut scenes, Activity::default(), Instant::now(), event)?;
+            assert_eq!(levels(rules.active.get_mut(&0xf2c).unwrap())?, [32; 2]);
+        }
+        rules.relinquish();
+        assert!(rules.active.is_empty());
+        rules.power_wake.now();
+        rx.try_recv()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn sleep_rule_does_not_need_display_state_or_override_an_external_change() -> Result<()> {
         let mut r = rule()?;
         r.settings.options = Options {
@@ -1132,7 +1205,7 @@ mod tests {
         let sample = Activity::default();
         let now = Instant::now();
         for (preparing, expected) in [(true, 0), (true, 0), (false, 127), (true, 0)] {
-            rules.advance(&mut scenes, sample, now, preparing)?;
+            rules.advance(&mut scenes, sample, now, Update::transition(preparing))?;
             assert_eq!(
                 levels(rules.active.get_mut(&0xf2c).unwrap())?,
                 [expected; 2]
@@ -1165,7 +1238,12 @@ mod tests {
             (true, false, false, 127),
         ] {
             rules.active.get_mut(&0xf2c).unwrap().settings.options.sleep = enabled;
-            rules.advance(&mut scenes, signal(0, off, 0), Instant::now(), preparing)?;
+            rules.advance(
+                &mut scenes,
+                signal(0, off, 0),
+                Instant::now(),
+                Update::transition(preparing),
+            )?;
             assert_eq!(
                 levels(rules.active.get_mut(&0xf2c).unwrap())?,
                 [expected; 2]
@@ -1198,7 +1276,12 @@ mod tests {
             (6, signal(120, false, 10), [0, 0]),
             (7, signal(0, false, 10), [127, 63]),
         ] {
-            rules.advance(&mut scenes, signal, t + Duration::from_secs(seconds), false)?;
+            rules.advance(
+                &mut scenes,
+                signal,
+                t + Duration::from_secs(seconds),
+                Update::Desktop,
+            )?;
             let r = rules.active.get_mut(&0xf2c).unwrap();
             assert_eq!(levels(r)?, expected);
             let mut value = Value::Brightness(expected[0]);
