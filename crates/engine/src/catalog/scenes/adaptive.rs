@@ -1,6 +1,8 @@
-//! Display, idle and movement rules never touch stored profile brightness.
+//! Display, sleep, idle and movement rules never touch stored profile brightness.
 //! Own only live decorative zones that were present on the reviewed connection.
 //! A Studio player already owns its zones and scales its own frames instead.
+#[cfg(target_os = "linux")]
+mod power;
 use super::*;
 use crate::activity::{self, Activity};
 use std::collections::BTreeSet;
@@ -55,6 +57,8 @@ pub fn options(model: u16, values: &crate::product::Preferences, motion: bool) -
     };
     Options {
         display: enabled(OFF, "Display Off"),
+        #[cfg(target_os = "linux")]
+        sleep: enabled(OFF, "Sleep or Shutdown"),
         minutes,
         moving,
     }
@@ -62,12 +66,18 @@ pub fn options(model: u16, values: &crate::product::Preferences, motion: bool) -
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Options {
     pub display: bool,
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sleep: bool,
     pub minutes: Option<u8>,
     pub moving: Option<u8>,
 }
 impl Options {
     pub fn enabled(self) -> bool {
         self != Self::default()
+    }
+    fn needs_activity(self) -> bool {
+        self.display || self.minutes.is_some() || self.moving.is_some()
     }
     fn check(self, a: Activity) -> Result<()> {
         ensure!(
@@ -89,6 +99,16 @@ impl Options {
             );
         }
         Ok(())
+    }
+    pub(crate) fn sleep(self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.sleep
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
     }
     fn percent(self, a: Activity, moving: bool) -> u8 {
         if self.display && a.display_off == Some(true)
@@ -362,6 +382,8 @@ impl Rule {
 #[derive(Default)]
 pub struct Rules {
     active: BTreeMap<u16, Rule>,
+    #[cfg(target_os = "linux")]
+    power: Option<power::Monitor>,
     cooler: Option<(Settings, Box<hanbo::Levels>)>,
     pointer: Option<(i32, i32)>,
     moved: Option<Instant>,
@@ -574,13 +596,26 @@ impl Rules {
         Ok(())
     }
     pub fn change(&mut self, r: Request, scenes: &mut Bank, routes: &radio::Routes) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if r.target.as_ref().is_some_and(|s| s.options.sleep) && self.power.is_none() {
+            self.power = Some(power::Monitor::start()?);
+        }
+        let signal = if r
+            .target
+            .as_ref()
+            .is_some_and(|s| s.options.needs_activity())
+        {
+            activity::sample()
+        } else {
+            Activity::default()
+        };
         if r.pid == hanbo::PID {
             let next = if let Some(s) = r.target {
                 ensure!(
                     s.slot.is_none() && s.options.enabled() && s.options.moving.is_none(),
                     "Select display or idle dimming for the cooler"
                 );
-                s.options.check(activity::sample())?;
+                s.options.check(signal)?;
                 Some((s, Box::new(hanbo::Levels::open()?)))
             } else {
                 None
@@ -595,11 +630,7 @@ impl Rules {
                 settings.options.moving.is_none() || wireless(r.pid, routes),
                 "Smart Dimming needs a wireless mouse."
             );
-            Some(Rule::start(
-                open_levels(r.pid, routes)?,
-                settings,
-                activity::sample(),
-            )?)
+            Some(Rule::start(open_levels(r.pid, routes)?, settings, signal)?)
         } else {
             None
         };
@@ -628,6 +659,21 @@ impl Rules {
         Ok(())
     }
     pub fn stop(&mut self, pid: Option<u16>, scenes: &mut Bank) -> Result<()> {
+        // Worker teardown must not undo the blackout just before shutdown.
+        // An explicit Stop rules command always restores the selected device.
+        #[cfg(target_os = "linux")]
+        if pid.is_none()
+            && self
+                .power
+                .as_mut()
+                .is_some_and(|m| m.sample().is_ok_and(|(preparing, _)| preparing))
+        {
+            self.active
+                .retain(|_, rule| !rule.settings.options.sleep || rule.scale != 0);
+            if self.cooler.as_ref().is_some_and(|(s, _)| s.options.sleep) {
+                self.cooler = None;
+            }
+        }
         let mut error = None;
         if pid.is_none_or(|n| n == hanbo::PID)
             && let Some((_, mut c)) = self.cooler.take()
@@ -648,13 +694,73 @@ impl Rules {
         }
         error.map_or(Ok(()), Err)
     }
+    fn options(&self) -> impl Iterator<Item = (u16, Options)> + '_ {
+        self.active
+            .iter()
+            .map(|(&id, r)| (id, r.settings.options))
+            .chain(self.cooler.iter().map(|(s, _)| (hanbo::PID, s.options)))
+    }
+    #[cfg(target_os = "linux")]
+    fn power_state(
+        &mut self,
+        scenes: &mut Bank,
+    ) -> Result<(bool, Option<zbus::zvariant::OwnedFd>)> {
+        if !self.options().any(|(_, opts)| opts.sleep) {
+            self.power = None;
+            return Ok((false, None));
+        }
+        let Some(monitor) = &mut self.power else {
+            bail!("Sleep lighting stopped. Start saved rules to retry.");
+        };
+        match monitor.sample() {
+            Ok(state) => Ok(state),
+            Err(e) => {
+                self.power = None;
+                let affected: Vec<_> = self
+                    .options()
+                    .filter_map(|(pid, o)| o.sleep.then_some(pid))
+                    .collect();
+                let mut failure = e;
+                for pid in affected {
+                    if let Err(restore) = self.stop(Some(pid), scenes) {
+                        failure = restore.context("Check device brightness");
+                    }
+                }
+                Err(failure).context("Sleep lighting stopped. Start saved rules to retry")
+            }
+        }
+    }
     pub fn tick(&mut self, scenes: &mut Bank) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        let (preparing, delay) = self.power_state(scenes)?;
+        #[cfg(not(target_os = "linux"))]
+        let preparing = false;
         if self.active.is_empty() && self.cooler.is_none() {
             return Ok(());
         }
-        self.advance(scenes, activity::sample(), Instant::now())
+        let signal = if self
+            .options()
+            .any(|(_, o)| o.needs_activity() && !(preparing && o.sleep()))
+        {
+            activity::sample()
+        } else {
+            Activity::default()
+        };
+        let result = self.advance(scenes, signal, Instant::now(), preparing);
+        // Scene-owned zones receive their new scale on the next frame.
+        #[cfg(target_os = "linux")]
+        if delay.is_some() {
+            scenes.tick()?;
+        }
+        result
     }
-    fn advance(&mut self, scenes: &mut Bank, a: Activity, now: Instant) -> Result<()> {
+    fn advance(
+        &mut self,
+        scenes: &mut Bank,
+        a: Activity,
+        now: Instant,
+        preparing: bool,
+    ) -> Result<()> {
         if let Some(xy) = a.pointer
             && self.pointer.replace(xy).is_some_and(|old| old != xy)
         {
@@ -663,12 +769,16 @@ impl Rules {
         let moving = self
             .moved
             .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(3));
+        let percent = |opts: Options, motion| -> Result<u8> {
+            if preparing && opts.sleep() {
+                return Ok(0);
+            }
+            opts.check(a)?;
+            Ok(opts.percent(a, motion))
+        };
         let mut error = None;
         if let Some((settings, c)) = self.cooler.as_mut()
-            && let Err(e) = settings
-                .options
-                .check(a)
-                .and_then(|()| c.apply(settings.options.percent(a, false)))
+            && let Err(e) = percent(settings.options, false).and_then(|n| c.apply(n))
         {
             let restore = c.release();
             self.cooler = None;
@@ -683,10 +793,7 @@ impl Rules {
             .active
             .extract_if(.., |_, r| {
                 let opts = r.settings.options;
-                match opts
-                    .check(a)
-                    .and_then(|()| r.apply(scenes, opts.percent(a, moving)))
-                {
+                match percent(opts, moving).and_then(|n| r.apply(scenes, n)) {
                     Ok(()) => false,
                     Err(e) => {
                         error = Some(e.context(format!(
@@ -823,6 +930,8 @@ mod tests {
                     display: true,
                     minutes: Some(2),
                     moving: Some(25),
+                    #[cfg(target_os = "linux")]
+                    sleep: false,
                 },
             },
             signal(0, false, 0),
@@ -834,6 +943,62 @@ mod tests {
             .map(|&c| Level::read(&mut rule.link, c))
             .collect()
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sleep_rule_does_not_need_display_state_or_override_an_external_change() -> Result<()> {
+        let mut r = rule()?;
+        r.settings.options = Options {
+            sleep: true,
+            ..Default::default()
+        };
+        let mut scenes = Bank::default();
+        let mut rules = Rules::default();
+        rules.active.insert(0xf2c, r);
+        let sample = Activity::default();
+        let now = Instant::now();
+        for (preparing, expected) in [(true, 0), (true, 0), (false, 127), (true, 0)] {
+            rules.advance(&mut scenes, sample, now, preparing)?;
+            assert_eq!(
+                levels(rules.active.get_mut(&0xf2c).unwrap())?,
+                [expected; 2]
+            );
+        }
+        let r = rules.active.get_mut(&0xf2c).unwrap();
+        r.controls[0].write_at(&mut r.link, 0, Value::Brightness(0), Value::Brightness(213))?;
+        // Simulate the worker dropping the rule when ownership changes.
+        assert!(r.apply(&mut scenes, 100).is_err());
+        assert!(r.restore(&mut scenes).is_err());
+        assert_eq!(levels(r)?, [213, 127]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sleep_rule_respects_opt_in_and_the_display_rule_on_wake() -> Result<()> {
+        let legacy: Options =
+            serde_json::from_str(r#"{"display":true,"minutes":null,"moving":null}"#)?;
+        assert!(!legacy.sleep);
+        let mut r = rule()?;
+        r.settings.options = legacy;
+        let mut rules = Rules::default();
+        rules.active.insert(0xf2c, r);
+        let mut scenes = Bank::default();
+        for (enabled, preparing, off, expected) in [
+            (false, true, false, 127),
+            (true, true, false, 0),
+            (true, false, true, 0),
+            (true, false, false, 127),
+        ] {
+            rules.active.get_mut(&0xf2c).unwrap().settings.options.sleep = enabled;
+            rules.advance(&mut scenes, signal(0, off, 0), Instant::now(), preparing)?;
+            assert_eq!(
+                levels(rules.active.get_mut(&0xf2c).unwrap())?,
+                [expected; 2]
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn display_idle_and_motion_restore_exact_levels_without_compounding() -> Result<()> {
         let mut r = rule()?;
@@ -858,7 +1023,7 @@ mod tests {
             (6, signal(120, false, 10), [0, 0]),
             (7, signal(0, false, 10), [127, 63]),
         ] {
-            rules.advance(&mut scenes, signal, t + Duration::from_secs(seconds))?;
+            rules.advance(&mut scenes, signal, t + Duration::from_secs(seconds), false)?;
             let r = rules.active.get_mut(&0xf2c).unwrap();
             assert_eq!(levels(r)?, expected);
             let mut value = Value::Brightness(expected[0]);
