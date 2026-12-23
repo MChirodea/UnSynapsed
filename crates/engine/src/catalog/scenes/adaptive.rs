@@ -349,6 +349,12 @@ impl Rule {
                 "The active lighting scene belongs to a different profile"
             );
             s.scale = percent;
+            // Deliver the dark frame immediately, even if Display Off
+            // wins the race with a pending shutdown. A zero scale alone
+            // does not mean Studio has written the frame yet.
+            if percent == 0 && self.settings.options.sleep() {
+                s.frame()?;
+            }
         }
         self.scale = percent;
         Ok(())
@@ -659,26 +665,32 @@ impl Rules {
         Ok(())
     }
     pub fn stop(&mut self, pid: Option<u16>, scenes: &mut Bank) -> Result<()> {
-        // Worker teardown must not undo the blackout just before shutdown.
-        // An explicit Stop rules command always restores the selected device.
+        let mut error = None;
+        // Quit may arrive before the first tick after PrepareForShutdown.
+        // Keep the lock through that last update and prevent Bank::stop
+        // from restoring opted-in Studio players during worker teardown.
         #[cfg(target_os = "linux")]
         if pid.is_none()
-            && self
-                .power
-                .as_mut()
-                .is_some_and(|m| m.sample().is_ok_and(|(preparing, _)| preparing))
+            && let Some(mut monitor) = self.power.take()
+            && let Ok((true, _delay)) = monitor.sample()
         {
-            self.active
-                .retain(|_, rule| !rule.settings.options.sleep || rule.scale != 0);
-            if self.cooler.as_ref().is_some_and(|(s, _)| s.options.sleep) {
-                self.cooler = None;
+            for (id, mut rule) in self.active.extract_if(.., |_, r| r.settings.options.sleep) {
+                if let Err(e) = rule.apply(scenes, 0) {
+                    error = Some(e);
+                } else {
+                    scenes.0.retain(|_, player| player.link.pid != id);
+                }
+            }
+            if let Some((_, mut c)) = self.cooler.take_if(|(s, _)| s.options.sleep)
+                && let Err(e) = c.apply(0)
+            {
+                error = Some(e);
             }
         }
-        let mut error = None;
         if pid.is_none_or(|n| n == hanbo::PID)
             && let Some((_, mut c)) = self.cooler.take()
         {
-            error = c.release().err()
+            error = c.release().err().or(error)
         }
         for (_, mut rule) in self
             .active
@@ -716,12 +728,20 @@ impl Rules {
             Ok(state) => Ok(state),
             Err(e) => {
                 self.power = None;
-                let affected: Vec<_> = self
+                // Keep independent rules running. The next activity sample
+                // decides their level without briefly relighting a dark display.
+                for rule in self.active.values_mut() {
+                    rule.settings.options.sleep = false;
+                }
+                if let Some((settings, _)) = &mut self.cooler {
+                    settings.options.sleep = false;
+                }
+                let inactive: Vec<_> = self
                     .options()
-                    .filter_map(|(pid, o)| o.sleep.then_some(pid))
+                    .filter_map(|(pid, o)| (!o.enabled()).then_some(pid))
                     .collect();
                 let mut failure = e;
-                for pid in affected {
+                for pid in inactive {
                     if let Err(restore) = self.stop(Some(pid), scenes) {
                         failure = restore.context("Check device brightness");
                     }
@@ -730,11 +750,32 @@ impl Rules {
             }
         }
     }
+    // Requests can keep the worker busy past its regular timer. Poll
+    // only the channel on these wakes and leave ordinary rules on schedule.
+    #[cfg(target_os = "linux")]
+    pub fn power_event(&mut self, scenes: &mut Bank, pairing: bool) -> Result<()> {
+        let Some(monitor) = &mut self.power else {
+            return Ok(());
+        };
+        if pairing {
+            monitor.skip_during_pairing();
+            return Ok(());
+        }
+        let was_preparing = monitor.preparing();
+        let (preparing, _delay) = self.power_state(scenes)?;
+        if preparing != was_preparing {
+            self.update(scenes, preparing)?;
+        }
+        Ok(())
+    }
     pub fn tick(&mut self, scenes: &mut Bank) -> Result<()> {
         #[cfg(target_os = "linux")]
-        let (preparing, delay) = self.power_state(scenes)?;
+        let (preparing, _delay) = self.power_state(scenes)?;
         #[cfg(not(target_os = "linux"))]
         let preparing = false;
+        self.update(scenes, preparing)
+    }
+    fn update(&mut self, scenes: &mut Bank, preparing: bool) -> Result<()> {
         if self.active.is_empty() && self.cooler.is_none() {
             return Ok(());
         }
@@ -746,13 +787,7 @@ impl Rules {
         } else {
             Activity::default()
         };
-        let result = self.advance(scenes, signal, Instant::now(), preparing);
-        // Scene-owned zones receive their new scale on the next frame.
-        #[cfg(target_os = "linux")]
-        if delay.is_some() {
-            scenes.tick()?;
-        }
-        result
+        self.advance(scenes, signal, Instant::now(), preparing)
     }
     fn advance(
         &mut self,
@@ -943,6 +978,146 @@ mod tests {
             .map(|&c| Level::read(&mut rule.link, c))
             .collect()
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sleep_rule_flushes_studio_if_display_off_arrives_just_before_shutdown() -> Result<()> {
+        let mut r = rule()?;
+        r.settings.options.sleep = true;
+        let mut rules = Rules::default();
+        rules.active.insert(0xf2c, r);
+        let mut scenes = Bank::default();
+        let (_, _, mut player) = super::super::tests::fixture()?;
+        player.frame()?;
+        let target = Output::Product(0xf2c);
+        scenes.0.insert(target, player);
+        for preparing in [false, true] {
+            rules.advance(&mut scenes, signal(0, true, 0), Instant::now(), preparing)?;
+            // No regular Studio frame in between the two events.
+            assert_eq!(
+                scenes.0[&target].zones[&26].last.level,
+                Value::Brightness(0)
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sleep_rule_keeps_studio_dark_only_during_shutdown() -> Result<()> {
+        for (tick_first, cancelled, explicit_stop) in [
+            (true, false, false),
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let (monitor, send) = power::Monitor::simulated();
+            let mut rules = Rules {
+                power: Some(monitor),
+                ..Default::default()
+            };
+            let mut r = rule()?;
+            r.settings.options = Options {
+                sleep: true,
+                ..Default::default()
+            };
+            rules.active.insert(0xf2c, r);
+            let mut scenes = Bank::default();
+            let (_, _, mut player) = super::super::tests::fixture()?;
+            player.frame()?;
+            let target = Output::Product(0xf2c);
+            scenes.0.insert(target, player);
+            let (fd, _) = std::os::unix::net::UnixStream::pair()?;
+            send.send(Some(std::os::fd::OwnedFd::from(fd).into()))?;
+            if tick_first {
+                rules.tick(&mut scenes)?;
+                assert_eq!(
+                    scenes.0[&target].zones[&26].last.level,
+                    Value::Brightness(0)
+                );
+            }
+            if cancelled {
+                send.send(None)?;
+            }
+            rules.stop(explicit_stop.then_some(0xf2c), &mut scenes)?;
+            if cancelled || explicit_stop {
+                assert_eq!(scenes.0[&target].scale, 100);
+            } else {
+                // Worker cleanup would otherwise write the saved brightness.
+                assert!(!scenes.0.contains_key(&target));
+            }
+            scenes.stop(None, None, None)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sleep_rule_losing_logind_keeps_display_off_until_the_screen_returns() -> Result<()> {
+        let (monitor, send) = power::Monitor::simulated();
+        let mut rules = Rules {
+            power: Some(monitor),
+            ..Default::default()
+        };
+        let mut r = rule()?;
+        r.settings.options = Options {
+            sleep: true,
+            display: true,
+            ..Default::default()
+        };
+        rules.active.insert(0xf2c, r);
+        let mut scenes = Bank::default();
+        let (fd, _) = std::os::unix::net::UnixStream::pair()?;
+        send.send(Some(std::os::fd::OwnedFd::from(fd).into()))?;
+        rules.tick(&mut scenes)?;
+        drop(send);
+        assert!(rules.tick(&mut scenes).is_err());
+        let opts = rules.status()[&0xf2c].options;
+        assert!(opts.display && !opts.sleep);
+        assert_eq!(levels(rules.active.get_mut(&0xf2c).unwrap())?, [0; 2]);
+        for (off, expected) in [(true, 0), (false, 127)] {
+            rules.advance(&mut scenes, signal(0, off, 0), Instant::now(), false)?;
+            assert_eq!(
+                levels(rules.active.get_mut(&0xf2c).unwrap())?,
+                [expected; 2]
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sleep_rule_handles_busy_worker_and_skips_pairing_without_holding_the_lock() -> Result<()> {
+        use std::{io::Read, os::unix::net::UnixStream};
+        let (monitor, send) = power::Monitor::simulated();
+        let mut rules = Rules {
+            power: Some(monitor),
+            ..Default::default()
+        };
+        let mut r = rule()?;
+        r.settings.options = Options {
+            sleep: true,
+            ..Default::default()
+        };
+        rules.active.insert(0xf2c, r);
+        let mut scenes = Bank::default();
+        for (pairing, expected) in [(true, 127), (false, 0)] {
+            let (fd, mut probe) = UnixStream::pair()?;
+            probe.set_nonblocking(true)?;
+            send.send(Some(std::os::fd::OwnedFd::from(fd).into()))?;
+            rules.power_event(&mut scenes, pairing)?;
+            assert_eq!(probe.read(&mut [0])?, 0);
+            rules.tick(&mut scenes)?;
+            assert_eq!(
+                levels(rules.active.get_mut(&0xf2c).unwrap())?,
+                [expected; 2]
+            );
+            send.send(None)?;
+            rules.power_event(&mut scenes, false)?;
+            assert_eq!(levels(rules.active.get_mut(&0xf2c).unwrap())?, [127; 2]);
+        }
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn sleep_rule_does_not_need_display_state_or_override_an_external_change() -> Result<()> {

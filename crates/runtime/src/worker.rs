@@ -621,6 +621,13 @@ impl Worker {
                 // Recheck on both queued requests and timer wakes, before
                 // another frame, profile operation or shutdown restoration.
                 state.manage_lighting(!blocked.load(std::sync::atomic::Ordering::Acquire));
+                #[cfg(target_os = "linux")]
+                if let Err(e) = state
+                    .adaptive
+                    .power_event(&mut state.panels, pairing.is_some())
+                {
+                    send(Reply::Error(format!("{e:#}")));
+                }
                 // A stale request must not release the current device's held
                 // buttons, DPI clutch or lighting before we reject it.
                 let received = match received {

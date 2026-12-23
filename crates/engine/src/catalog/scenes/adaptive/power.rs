@@ -13,6 +13,20 @@ pub(super) struct Monitor {
 }
 
 impl Monitor {
+    #[cfg(test)]
+    pub(super) fn simulated() -> (Self, mpsc::Sender<Option<OwnedFd>>) {
+        let (send, events) = mpsc::channel();
+        let (cancel, _) = oneshot::channel();
+        (
+            Self {
+                events,
+                preparing: false,
+                _cancel: cancel,
+            },
+            send,
+        )
+    }
+
     pub(super) fn start() -> Result<Self> {
         ensure!(!crate::TEST_SUPPORT, "No system bus in simulations");
         let (ready, setup) = mpsc::channel();
@@ -38,13 +52,24 @@ impl Monitor {
             })?;
         setup
             .recv_timeout(Duration::from_secs(2))
-            .context("Timed out connecting to logind")?
+            .context("Could not start sleep lighting. Check logind permissions")?
             .context("Could not start sleep lighting. Check logind permissions")?;
         Ok(Self {
             events,
             preparing: false,
             _cancel: cancel,
         })
+    }
+
+    pub(super) fn preparing(&self) -> bool {
+        self.preparing
+    }
+
+    // Pairing has exclusive access to the receiver. Release a queued
+    // delay lock without scheduling a stale blackout for its next occupant.
+    pub(super) fn skip_during_pairing(&mut self) {
+        let _ = self.sample();
+        self.preparing = false;
     }
 
     pub(super) fn sample(&mut self) -> Result<(bool, Option<OwnedFd>)> {
@@ -90,12 +115,14 @@ async fn listen(
         "org.freedesktop.login1.Manager",
     )
     .await?;
+    let mut owner = manager.receive_owner_changed().await?;
     let mut sleep = manager.receive_signal("PrepareForSleep").await?;
     let mut shutdown = manager.receive_signal("PrepareForShutdown").await?;
     let mut delay = Some(inhibit(&manager).await?);
     ready.send(Ok(()))?;
     loop {
         let signal = tokio::select! {
+            _ = owner.next() => anyhow::bail!("Lost connection to logind"),
             msg = sleep.next() => msg,
             msg = shutdown.next() => msg,
         }
@@ -119,13 +146,7 @@ mod tests {
 
     #[test]
     fn sleep_rule_releases_delay_after_one_update_and_ignores_cancelled_requests() -> Result<()> {
-        let (send, events) = mpsc::channel();
-        let (cancel, _) = oneshot::channel();
-        let mut monitor = Monitor {
-            events,
-            preparing: false,
-            _cancel: cancel,
-        };
+        let (mut monitor, send) = Monitor::simulated();
         let (a, b) = UnixStream::pair()?;
         send.send(Some(std::os::fd::OwnedFd::from(a).into()))?;
         let (preparing, guard) = monitor.sample()?;
